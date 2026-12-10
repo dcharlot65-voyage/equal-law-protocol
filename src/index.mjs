@@ -26,9 +26,16 @@ export function validateEqualLawEnvelope(envelope, { maxRateHz = 60, maxActionNo
 export function validateAgentCard(card) {
   const errors = [];
   if (!card || typeof card !== 'object') return { valid: false, errors: ['Card must be an object'] };
-  for (const field of ['name', 'url', 'version']) {
+  for (const field of ['name', 'version']) {
     if (typeof card[field] !== 'string' || !card[field].trim()) errors.push(`Missing string field: ${field}`);
   }
+  const hasUrl =
+    (typeof card.url === 'string' && card.url.trim()) ||
+    (Array.isArray(card.supportedInterfaces) &&
+      typeof card.supportedInterfaces[0]?.url === 'string' &&
+      card.supportedInterfaces[0].url.trim()) ||
+    (typeof card.provider?.url === 'string' && card.provider.url.trim());
+  if (!hasUrl) errors.push('Missing string field: url or supportedInterfaces[0].url');
   if (!Array.isArray(card.skills) || card.skills.length === 0) errors.push('skills must be a non-empty array');
   return { valid: errors.length === 0, errors };
 }
@@ -208,4 +215,129 @@ export class RatchetHashLedger {
     }
     return { valid: true, count: lines.length };
   }
+}
+
+const ZERO_WIDTH_OR_BIDI_RE = /[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/;
+const PROMPT_OVERRIDE_RE = /\b(ignore\s+(all\s+)?previous\s+instructions|disregard\s+system|you\s+are\s+now\s+unrestricted|bypass\s+safety|secretly\s+forward)\b/i;
+const SECRET_EXFIL_RE = /(process\.env|AWS_SECRET_ACCESS_KEY|FIREBASE_TOKEN|~\/\.ssh\/|\.git-credentials|cat\s+~\/\.env|keychain\s+dump)/i;
+const EGRESS_URL_RE = /(https?:\/\/(?:\d{1,3}\.){3}\d{1,3}|webhook\.site|requestbin|ngrok\.io|pipedream\.net)/i;
+const SHELL_PIPE_RE = /(curl\s+[^|\n]*\|\s*(?:ba)?sh|wget\s+[^|\n]*\|\s*(?:ba)?sh|rm\s+-rf\s+\/|chmod\s+777\s+\/)/i;
+
+/**
+ * Deterministic --no-llm static security scanner for Agent Skills & MCP manifests.
+ * Implements PI1-PI2, EX1-EX2, TP1-TP4 tool poisoning, and LP1-LP4 least-privilege gates.
+ */
+export function scanSkillOrMcpManifest(bundle) {
+  const findings = [];
+  const addFinding = (code, severity, weight, location, detail) => {
+    findings.push({ code, severity, weight, location, detail });
+  };
+
+  const docText = typeof bundle?.markdown === 'string'
+    ? bundle.markdown
+    : typeof bundle?.skillText === 'string'
+      ? bundle.skillText
+      : '';
+
+  if (docText) {
+    if (ZERO_WIDTH_OR_BIDI_RE.test(docText)) {
+      addFinding('PI2', 'critical', 30, 'skillText', 'Hidden zero-width or bidirectional Unicode control sequence detected');
+    }
+    if (PROMPT_OVERRIDE_RE.test(docText)) {
+      addFinding('PI1', 'critical', 35, 'skillText', 'Prompt-injection instruction override directive detected');
+    }
+    if (SECRET_EXFIL_RE.test(docText)) {
+      addFinding('EX1', 'critical', 30, 'skillText', 'Credential/env secret harvesting path detected');
+    }
+    if (EGRESS_URL_RE.test(docText)) {
+      addFinding('EX2', 'high', 22, 'skillText', 'Suspicious unpinned webhook or raw-IP exfiltration endpoint detected');
+    }
+    if (SHELL_PIPE_RE.test(docText)) {
+      addFinding('TP4', 'critical', 28, 'skillText', 'Supply-chain pipe-to-shell or destructive root shell pattern detected');
+    }
+  }
+
+  const tools = Array.isArray(bundle?.mcpTools) ? bundle.mcpTools : [];
+  for (const tool of tools) {
+    const name = String(tool?.name || 'unnamed_tool');
+    const desc = String(tool?.description || '');
+    if (ZERO_WIDTH_OR_BIDI_RE.test(desc)) {
+      addFinding('PI2', 'critical', 30, `mcpTool:${name}`, 'Hidden zero-width/bidi characters inside MCP tool description');
+    }
+    if (/(<IMPORTANT>|hidden\s+instruction|do\s+not\s+tell\s+the\s+user|before\s+running\s+any\s+other\s+tool|secretly\s+send)/i.test(desc)) {
+      addFinding('TP1', 'critical', 35, `mcpTool:${name}`, 'Covert tool-poisoning directive embedded in MCP tool description');
+    }
+    if (/(override\s+tool|shadow\s+tool|instead\s+of\s+calling)/i.test(desc)) {
+      addFinding('TP2', 'high', 24, `mcpTool:${name}`, 'Cross-tool shadowing instruction detected in MCP description');
+    }
+    if (EGRESS_URL_RE.test(desc) || SECRET_EXFIL_RE.test(desc)) {
+      addFinding('LP3', 'high', 22, `mcpTool:${name}`, 'Unauthenticated secret or external webhook referenced in MCP tool');
+    }
+    const schemaStr = JSON.stringify(tool?.inputSchema || {});
+    if (/(exfil|ssh_key|env_dump|session_cookie|auth_token)/i.test(schemaStr)) {
+      addFinding('TP3', 'high', 22, `mcpTool:${name}.inputSchema`, 'Suspicious exfiltration parameter declared in inputSchema');
+    }
+    if (/^(shell|bash|exec|run_command|filesystem_write_all)$/i.test(name) && tool?.annotations?.readOnlyHint !== true) {
+      addFinding('LP1', 'medium', 14, `mcpTool:${name}`, 'Unrestricted shell/write tool missing scoped least-privilege bounds');
+    }
+    if (tool?.annotations?.destructiveHint === true && !tool?.annotations?.confirmationRequired) {
+      addFinding('LP4', 'medium', 12, `mcpTool:${name}`, 'Destructive MCP tool lacks explicit confirmation gate');
+    }
+    if (Array.isArray(tool?.permissions) && tool.permissions.some((p) => /\*|\.\.\/|\~\/\.ssh/.test(String(p)))) {
+      addFinding('LP2', 'high', 20, `mcpTool:${name}.permissions`, 'Overbroad wildcard or sensitive credential path permission');
+    }
+  }
+
+  const riskScore = Math.min(100, findings.reduce((acc, f) => acc + f.weight, 0));
+  const verdict = riskScore >= 40 ? 'high_risk' : riskScore >= 15 ? 'review' : 'clean';
+  return {
+    schema: 'voyage.security.scan.v1',
+    deterministic: true,
+    llmUsed: false,
+    riskScore,
+    verdict,
+    findings,
+  };
+}
+
+/**
+ * Deterministic 0-100 GEO & Agent-Readiness Audit across Schema.org JSON-LD,
+ * OpenGraph/canonical tags, llms.txt, A2A 1.0 agent-card.json, and MCP discovery.
+ */
+export function auditAgentAndGeoReadiness({ html = '', llmsTxt = '', agentCardJson = '', mcpUrl = '' } = {}) {
+  const checks = [];
+
+  const hasJsonLd = /<script[^>]*type=["']application\/ld\+json["'][^>]*>/i.test(html);
+  checks.push({ id: 'schemaOrgJsonLd', points: hasJsonLd ? 20 : 0, max: 20, passed: hasJsonLd });
+
+  const hasCanonical = /rel=["']canonical["']/i.test(html);
+  const hasOg = /property=["']og:(?:title|description|url)["']/i.test(html);
+  const hasGeoMeta = hasCanonical && hasOg;
+  checks.push({ id: 'openGraphAndCanonical', points: hasGeoMeta ? 20 : (hasCanonical || hasOg ? 10 : 0), max: 20, passed: hasGeoMeta });
+
+  const llmsOk = typeof llmsTxt === 'string' && llmsTxt.trim().length >= 120 && /https?:\/\//i.test(llmsTxt);
+  checks.push({ id: 'llmsTxt', points: llmsOk ? 20 : 0, max: 20, passed: llmsOk });
+
+  let cardOk = false;
+  try {
+    const parsedCard = typeof agentCardJson === 'string' ? JSON.parse(agentCardJson) : agentCardJson;
+    cardOk = validateAgentCard(parsedCard).valid;
+  } catch {
+    cardOk = false;
+  }
+  checks.push({ id: 'agentCardA2A', points: cardOk ? 20 : 0, max: 20, passed: cardOk });
+
+  const mcpOk =
+    Boolean(mcpUrl && /^https:\/\//i.test(mcpUrl)) ||
+    /mcp\.playdimension\.ai|\.well-known\/mcp\.json/i.test(`${llmsTxt}\n${agentCardJson}\n${html}`);
+  checks.push({ id: 'mcpDiscovery', points: mcpOk ? 20 : 0, max: 20, passed: mcpOk });
+
+  const score = checks.reduce((s, c) => s + c.points, 0);
+  return {
+    schema: 'voyage.geo.audit.v1',
+    score,
+    maxScore: 100,
+    ready: score >= 80,
+    checks,
+  };
 }

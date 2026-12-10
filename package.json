@@ -1,7 +1,7 @@
 {
   "name": "@voyagetracable/equal-law-protocol",
-  "version": "1.1.0",
-  "description": "Equal-Law Human & Agent Gameplay verifier: deterministic tick-input envelopes, GGC v0 content IDs & GGRQ requests, canonical verdicts, A2A 1.0 agent-card validator, Streamable HTTP MCP builder, and hash-chained Ratchet ledgers.",
+  "version": "1.2.0",
+  "description": "Equal-Law Human & Agent Gameplay verifier: deterministic tick-input envelopes, GGC v0 content IDs & GGRQ requests, canonical verdicts, offline Skill/MCP security scanner, A2A 1.0 & GEO auditor, and hash-chained Ratchet ledgers.",
   "type": "module",
   "main": "./src/index.mjs",
   "exports": {
